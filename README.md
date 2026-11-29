@@ -13,7 +13,8 @@ Vive en un icono junto al reloj de Windows y, cada cierto tiempo, te recuerda:
 La pausa para pararte avisa 30 segundos antes, se puede posponer 5 minutos **una sola vez**,
 y tiene un "Saltar esta vez" para emergencias.
 
-Todo se configura en **Ajustes** (clic derecho en el icono del ojo → Ajustes).
+Todo se configura en **Ajustes** (clic derecho en el icono del ojo → Ajustes),
+incluida la opción **"Abrir al encender el PC"** para que arranque sola con Windows.
 
 ## Recomendaciones en las que se basa
 

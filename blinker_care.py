@@ -19,8 +19,9 @@ import tkinter as tk
 
 try:
     import winsound  # solo existe en Windows
+    import winreg
 except ImportError:
-    winsound = None
+    winsound = winreg = None
 
 try:
     import pystray
@@ -81,6 +82,46 @@ def save_config(cfg):
             json.dump(cfg, f, indent=2)
     except OSError:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Abrir al encender el PC: Windows lanza lo que esté en esta clave del registro
+# (la misma lista que ves en Administrador de tareas → Aplicaciones de inicio)
+# ---------------------------------------------------------------------------
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "BlinkerCare"
+
+
+def startup_command():
+    if getattr(sys, "frozen", False):          # .exe
+        return f'"{sys.executable}"'
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return f'"{pythonw}" "{os.path.abspath(__file__)}"'
+
+
+def get_autostart():
+    """Devuelve el comando registrado, o None si no abre sola."""
+    if not winreg:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+            return winreg.QueryValueEx(key, RUN_NAME)[0]
+    except OSError:
+        return None
+
+
+def set_autostart(enabled):
+    if not winreg:
+        return
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                        winreg.KEY_SET_VALUE) as key:
+        if enabled:
+            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, startup_command())
+        else:
+            try:
+                winreg.DeleteValue(key, RUN_NAME)
+            except FileNotFoundError:
+                pass
 
 
 def fmt_time(seconds):
@@ -441,6 +482,14 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.hide_settings)
         self.build_ui()
 
+        # Si el .exe se movió de carpeta, actualizar la ruta de inicio automático
+        current = get_autostart()
+        if getattr(sys, "frozen", False) and current and current != startup_command():
+            try:
+                set_autostart(True)
+            except OSError:
+                pass
+
         self.icon = None
         if pystray:
             self.start_tray()
@@ -516,13 +565,18 @@ class App:
                               activeforeground=BG, font=(FONT, 10))
         pos.grid(row=8, column=1, columnspan=2, sticky="w")
 
+        checks = tk.Frame(r, bg=BG)
+        checks.grid(row=9, column=0, columnspan=3, padx=16, pady=(6, 0), sticky="w")
         self.sound_var = tk.BooleanVar(value=self.cfg["sound"])
-        tk.Checkbutton(r, text="Sonido suave", variable=self.sound_var,
-                       command=self.toggle_sound, fg=FG, bg=BG,
-                       selectcolor=PANEL, activebackground=BG,
-                       activeforeground=FG, font=(FONT, 10)
-                       ).grid(row=9, column=0, columnspan=3, padx=16, pady=(6, 0),
-                              sticky="w")
+        self.autostart_var = tk.BooleanVar(value=get_autostart() is not None)
+        for text, var, cmd in (("Sonido suave", self.sound_var, self.toggle_sound),
+                               ("Abrir al encender el PC", self.autostart_var,
+                                self.toggle_autostart)):
+            tk.Checkbutton(checks, text=text, variable=var, command=cmd,
+                           fg=FG, bg=BG, selectcolor=PANEL, activebackground=BG,
+                           activeforeground=FG, font=(FONT, 10)).pack(anchor="w")
+        if not winreg:
+            self.autostart_var.set(False)
 
         tests = tk.Frame(r, bg=BG)
         tests.grid(row=10, column=0, columnspan=3, padx=20, pady=(14, 0), sticky="we")
@@ -617,6 +671,12 @@ class App:
     def toggle_sound(self):
         self.cfg["sound"] = self.sound_var.get()
         save_config(self.cfg)
+
+    def toggle_autostart(self):
+        try:
+            set_autostart(self.autostart_var.get())
+        except OSError:
+            self.autostart_var.set(get_autostart() is not None)
 
     def toggle_pause(self):
         self.running = not self.running
