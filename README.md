@@ -22,7 +22,17 @@ Todo se configura en **Ajustes** (clic derecho en el icono del ojo → Ajustes).
 - **Parpadeo:** lo normal son 15–20 parpadeos por minuto; frente a una pantalla baja a 5–7.
   Parpadear de forma completa y con calma ayuda a hidratar el ojo.
 
-## Cómo usarla
+## Descargar (sin instalar nada)
+
+1. Ve a **[Releases](https://github.com/Claudio-Rain/blinker-care/releases/latest)** y descarga **`BlinkerCare.exe`**.
+2. Haz doble clic para abrirla. Busca el icono del ojo junto al reloj.
+
+> **Windows puede mostrar "Windows protegió su PC"** porque la app no está firmada
+> (firmarla cuesta dinero). Haz clic en **"Más información" → "Ejecutar de todas formas"**.
+
+Tus ajustes se guardan en `%APPDATA%\BlinkerCare\config.json`.
+
+## Ejecutar desde el código
 
 Requisitos: Windows y Python 3.9 o superior.
 
@@ -32,5 +42,8 @@ python blinker_care.py
 ```
 
 O haz doble clic en **`Iniciar Blinker Care.bat`** para abrirla sin ventana de consola.
+En este modo los ajustes se guardan en `config.json`, en la misma carpeta.
 
-Tus ajustes se guardan en `config.json` (en la misma carpeta).
+## Crear el .exe
+
+Haz doble clic en **`build.bat`**. El resultado queda en `dist\BlinkerCare.exe`.

@@ -13,6 +13,7 @@ import json
 import math
 import os
 import queue
+import sys
 import time
 import tkinter as tk
 
@@ -30,7 +31,14 @@ except ImportError:  # sin icono de bandeja: la ventana de ajustes queda visible
 # ---------------------------------------------------------------------------
 # Configuración
 # ---------------------------------------------------------------------------
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    # Como .exe (PyInstaller): guardar ajustes en %APPDATA%\BlinkerCare
+    APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
+                           "BlinkerCare")
+    os.makedirs(APP_DIR, exist_ok=True)
+else:
+    # Como script: guardar ajustes junto al código
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 
 DEFAULTS = {
