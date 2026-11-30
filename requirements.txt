@@ -1,2 +1,2 @@
-pystray>=0.19
+pystray>=0.19; sys_platform == "win32"
 pillow>=9.0

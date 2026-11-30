@@ -1,41 +1,57 @@
 """
 Blinker Care - recordatorios para cuidar tus ojos: parpadear, pararte y respirar.
 
-La app vive en el icono junto al reloj de Windows (bandeja del sistema).
-Cada cierto tiempo aparece un pop-up pequeño en la esquina derecha, y cada
-20 minutos una pausa a pantalla completa para pararte y mirar lejos.
+Funciona en Windows y macOS:
+- Windows: la app vive en el icono junto al reloj (bandeja del sistema).
+- macOS:   la app vive en el Dock; clic en su icono para abrir los Ajustes.
+
+Cada cierto tiempo aparece un pop-up pequeño a la derecha, y cada 20 minutos
+una pausa a pantalla completa para pararte y mirar lejos.
 
 Ejecutar:  python blinker_care.py
-(o doble clic en "Iniciar Blinker Care.bat" para abrirla sin consola)
+(en Windows también: doble clic en "Iniciar Blinker Care.bat", sin consola)
 """
 import ctypes
 import json
 import math
 import os
+import plistlib
 import queue
+import subprocess
 import sys
 import time
 import tkinter as tk
 
-try:
-    import winsound  # solo existe en Windows
-    import winreg
-except ImportError:
-    winsound = winreg = None
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
 
 try:
-    import pystray
-    from PIL import Image, ImageDraw
-except ImportError:  # sin icono de bandeja: la ventana de ajustes queda visible
-    pystray = None
+    import winsound  # solo existe en Windows
+except ImportError:
+    winsound = None
+try:
+    import winreg  # solo existe en Windows
+except ImportError:
+    winreg = None
+
+pystray = None
+if IS_WIN:  # icono junto al reloj (en Mac usamos el Dock)
+    try:
+        import pystray
+        from PIL import Image, ImageDraw
+    except ImportError:
+        pystray = None
 
 # ---------------------------------------------------------------------------
 # Configuración
 # ---------------------------------------------------------------------------
 if getattr(sys, "frozen", False):
-    # Como .exe (PyInstaller): guardar ajustes en %APPDATA%\BlinkerCare
-    APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
-                           "BlinkerCare")
+    # Como app empaquetada (.exe / .app): ajustes en la carpeta del usuario
+    if IS_MAC:
+        APP_DIR = os.path.expanduser("~/Library/Application Support/BlinkerCare")
+    else:
+        APP_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
+                               "BlinkerCare")
     os.makedirs(APP_DIR, exist_ok=True)
 else:
     # Como script: guardar ajustes junto al código
@@ -48,7 +64,8 @@ DEFAULTS = {
     "break_length": 2.0,      # cuántos minutos dura esa pausa
     "breathe_minutes": 30.0,  # cada cuánto hacer una pausa de respiración
     "breath_cycles": 3,       # cuántas respiraciones guiadas
-    "position": "abajo",      # "abajo" o "arriba" (siempre a la derecha)
+    # "abajo" o "arriba" (siempre a la derecha). En Mac, arriba como las notificaciones
+    "position": "arriba" if IS_MAC else "abajo",
     "sound": False,           # sonido suave al recordar
 }
 POSITIONS = {"abajo": "Abajo a la derecha", "arriba": "Arriba a la derecha"}
@@ -61,7 +78,18 @@ BORDER = "#3a4458"
 FG = "#e8ecf2"
 MUTED = "#8a94a6"
 ACCENT = "#5ec8b8"
-FONT = "Segoe UI"
+ACCENT_HOVER = "#7fd9cc"
+
+if IS_WIN:
+    FONT = "Segoe UI"
+elif IS_MAC:
+    FONT = "Helvetica Neue"
+else:
+    FONT = "Helvetica"
+
+# Márgenes de los pop-ups con el borde de la pantalla
+MARGIN_TOP = 40 if IS_MAC else 16      # Mac: barra de menú arriba
+MARGIN_BOTTOM = 100 if IS_MAC else 60  # Windows: barra de tareas / Mac: Dock
 
 
 def load_config():
@@ -84,42 +112,91 @@ def save_config(cfg):
         pass
 
 
+def play_sound(kind="soft"):
+    """kind: "soft" (aviso suave) o "alert" (la pausa importante)."""
+    try:
+        if IS_WIN and winsound:
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION if kind == "alert"
+                                 else winsound.MB_ICONASTERISK)
+        elif IS_MAC:
+            name = "Glass" if kind == "alert" else "Tink"
+            subprocess.Popen(["afplay", f"/System/Library/Sounds/{name}.aiff"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------------------
-# Abrir al encender el PC: Windows lanza lo que esté en esta clave del registro
-# (la misma lista que ves en Administrador de tareas → Aplicaciones de inicio)
+# Abrir al encender el computador
+#   Windows: una entrada en el registro (Administrador de tareas → Inicio)
+#   macOS:   un archivo en ~/Library/LaunchAgents (Ajustes → Ítems de inicio)
 # ---------------------------------------------------------------------------
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "BlinkerCare"
+MAC_AGENT_LABEL = "com.blinkercare.app"
+MAC_AGENT = os.path.expanduser(f"~/Library/LaunchAgents/{MAC_AGENT_LABEL}.plist")
+AUTOSTART_OK = bool(IS_WIN and winreg) or IS_MAC
+
+
+def startup_args():
+    """El comando que hay que ejecutar para abrir esta misma app."""
+    script = os.path.abspath(__file__)
+    if getattr(sys, "frozen", False):
+        if IS_MAC and ".app/" in sys.executable:   # abrir el paquete .app entero
+            bundle = sys.executable[:sys.executable.index(".app/") + 4]
+            return ["/usr/bin/open", bundle]
+        return [sys.executable]
+    if IS_WIN:
+        pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        return [pythonw, script]
+    return [sys.executable, script]
 
 
 def startup_command():
-    if getattr(sys, "frozen", False):          # .exe
-        return f'"{sys.executable}"'
-    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    return f'"{pythonw}" "{os.path.abspath(__file__)}"'
+    args = startup_args()
+    if IS_WIN:
+        return " ".join(f'"{a}"' for a in args)
+    return " ".join(args)
 
 
 def get_autostart():
     """Devuelve el comando registrado, o None si no abre sola."""
-    if not winreg:
-        return None
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            return winreg.QueryValueEx(key, RUN_NAME)[0]
-    except OSError:
-        return None
+    if IS_WIN and winreg:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
+                return winreg.QueryValueEx(key, RUN_NAME)[0]
+        except OSError:
+            return None
+    if IS_MAC:
+        try:
+            with open(MAC_AGENT, "rb") as f:
+                return " ".join(plistlib.load(f).get("ProgramArguments", []))
+        except (OSError, ValueError):
+            return None
+    return None
 
 
 def set_autostart(enabled):
-    if not winreg:
-        return
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
-                        winreg.KEY_SET_VALUE) as key:
+    if IS_WIN and winreg:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0,
+                            winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, startup_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, RUN_NAME)
+                except FileNotFoundError:
+                    pass
+    elif IS_MAC:
         if enabled:
-            winreg.SetValueEx(key, RUN_NAME, 0, winreg.REG_SZ, startup_command())
+            os.makedirs(os.path.dirname(MAC_AGENT), exist_ok=True)
+            with open(MAC_AGENT, "wb") as f:
+                plistlib.dump({"Label": MAC_AGENT_LABEL,
+                               "ProgramArguments": startup_args(),
+                               "RunAtLoad": True}, f)
         else:
             try:
-                winreg.DeleteValue(key, RUN_NAME)
+                os.remove(MAC_AGENT)
             except FileNotFoundError:
                 pass
 
@@ -132,6 +209,28 @@ def fmt_time(seconds):
 def ease(p):
     """Curva suave 0→1 (para que las animaciones no sean bruscas)."""
     return (1 - math.cos(math.pi * p)) / 2
+
+
+# ---------------------------------------------------------------------------
+# Botón plano: un Label que se comporta como botón.
+# (En Mac, tk.Button ignora los colores y se vería blanco con texto blanco.)
+# ---------------------------------------------------------------------------
+class FlatButton(tk.Label):
+    def __init__(self, parent, text, command, primary=False, size=10, bold=False,
+                 padx=12, pady=4):
+        self.normal = ACCENT if primary else PANEL
+        self.hover = ACCENT_HOVER if primary else BORDER
+        super().__init__(parent, text=text, bg=self.normal,
+                         fg=BG if primary else FG, cursor="hand2",
+                         font=(FONT, size, "bold" if bold else "normal"),
+                         padx=padx, pady=pady)
+        self.command = command
+        self.bind("<Button-1>", lambda e: self.invoke())
+        self.bind("<Enter>", lambda e: self.configure(bg=self.hover))
+        self.bind("<Leave>", lambda e: self.configure(bg=self.normal))
+
+    def invoke(self):
+        self.command()
 
 
 # ---------------------------------------------------------------------------
@@ -150,12 +249,15 @@ class RightPopup(tk.Toplevel):
         self.attributes("-alpha", 0.0)
         self.configure(bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
 
-        # Escalado de Windows (125 %, 150 %...): agrandar todo en proporción
+        # Escalado de pantalla (125 %, 150 %...): agrandar todo en proporción
         self.s = self.winfo_fpixels("1i") / 96.0
         w, h = self.px(self.W), self.px(self.H)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         x = sw - w - self.px(16)
-        y = self.px(16) if position == "arriba" else sh - h - self.px(60)  # barra de tareas
+        if position == "arriba":
+            y = self.px(MARGIN_TOP)
+        else:
+            y = sh - h - self.px(MARGIN_BOTTOM)
         self.geometry(f"{w}x{h}+{x}+{y}")
 
         # Izquierda: dibujo animado.  Derecha: textos (centrados en vertical).
@@ -171,6 +273,8 @@ class RightPopup(tk.Toplevel):
         close.place(relx=1.0, x=-self.px(8), y=0, anchor="ne")
         close.bind("<Button-1>", lambda e: self.close())
 
+        if IS_MAC:
+            self.lift()
         self.start = time.monotonic()
 
     def px(self, v):
@@ -261,7 +365,7 @@ class BlinkPopup(RightPopup):
 def virtual_screen(win):
     """Rectángulo que cubre TODOS los monitores: (x, y, ancho, alto)."""
     try:
-        m = ctypes.windll.user32.GetSystemMetrics
+        m = ctypes.windll.user32.GetSystemMetrics   # solo Windows
         return m(76), m(77), m(78), m(79)
     except Exception:
         return 0, 0, win.winfo_screenwidth(), win.winfo_screenheight()
@@ -270,7 +374,7 @@ def virtual_screen(win):
 class BreakOverlay(tk.Toplevel):
     """Pausa obligatoria a pantalla completa: pararse, mirar lejos y moverse.
 
-    Cubre todas las pantallas hasta que termina la cuenta atrás y aprietas
+    Cubre la pantalla hasta que termina la cuenta atrás y aprietas
     "Volver a trabajar". Se puede posponer UNA vez, o saltar en una emergencia.
     """
     RING = 190  # diámetro del anillo de progreso
@@ -335,18 +439,13 @@ class BreakOverlay(tk.Toplevel):
 
         self.buttons = tk.Frame(card, bg=BG)
         self.buttons.pack()
-        self.done_btn = tk.Button(self.buttons, text="Volver a trabajar",
-                                  command=lambda: self.close(self.on_done),
-                                  relief="flat", bg=ACCENT, fg=BG,
-                                  activebackground=ACCENT, activeforeground=BG,
-                                  cursor="hand2", font=(FONT, 12, "bold"),
-                                  padx=p(20), pady=p(6))
+        self.done_btn = FlatButton(self.buttons, "Volver a trabajar",
+                                   lambda: self.close(self.on_done), primary=True,
+                                   size=12, bold=True, padx=p(20), pady=p(6))
         if can_postpone:
-            self.postpone_btn = tk.Button(
-                self.buttons, text="Posponer 5 min",
-                command=lambda: self.close(self.on_postpone), relief="flat",
-                bg=PANEL, fg=FG, activebackground=BORDER, activeforeground=FG,
-                cursor="hand2", font=(FONT, 11), padx=p(16), pady=p(5))
+            self.postpone_btn = FlatButton(self.buttons, "Posponer 5 min",
+                                           lambda: self.close(self.on_postpone),
+                                           size=11, padx=p(16), pady=p(5))
             self.postpone_btn.pack()
         self.skip = tk.Label(card, text="Saltar esta vez", fg=MUTED, bg=BG,
                              font=(FONT, 9, "underline"), cursor="hand2")
@@ -354,6 +453,7 @@ class BreakOverlay(tk.Toplevel):
         self.skip.bind("<Button-1>", lambda e: self.close(self.on_done))
 
         self.start = time.monotonic()
+        self.lift()
         self.focus_force()
         self.animate()
 
@@ -381,8 +481,7 @@ class BreakOverlay(tk.Toplevel):
                 child.pack_forget()
             self.skip.pack_forget()
             self.done_btn.pack(pady=(0, self.px(4)))
-            if winsound:
-                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            play_sound("soft")
 
         if t < 1.0 or not self.finished:
             self.after(50, self.animate)
@@ -445,7 +544,7 @@ class BreathePopup(RightPopup):
 
 
 # ---------------------------------------------------------------------------
-# Icono de la bandeja del sistema
+# Icono de la bandeja del sistema (solo Windows)
 # ---------------------------------------------------------------------------
 def make_tray_image():
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -472,6 +571,14 @@ class App:
         self.reset_break()
         self.reset_breathe()
 
+        # Dónde "vive" la app cuando la ventana de ajustes está cerrada
+        if pystray:
+            self.home = "tray"      # Windows: icono junto al reloj
+        elif IS_MAC:
+            self.home = "dock"      # Mac: icono en el Dock
+        else:
+            self.home = None        # sin eso, la ventana de ajustes queda abierta
+
         # El icono de la bandeja corre en otro hilo; sus clics llegan por esta
         # cola y los atiende Tkinter (Tkinter solo se puede usar desde su hilo).
         self.actions = queue.Queue()
@@ -482,7 +589,7 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.hide_settings)
         self.build_ui()
 
-        # Si el .exe se movió de carpeta, actualizar la ruta de inicio automático
+        # Si la app empaquetada se movió de carpeta, actualizar el inicio automático
         current = get_autostart()
         if getattr(sys, "frozen", False) and current and current != startup_command():
             try:
@@ -491,19 +598,25 @@ class App:
                 pass
 
         self.icon = None
-        if pystray:
+        if self.home == "tray":
             self.start_tray()
+        elif self.home == "dock":
+            self.setup_mac()
+
+        if self.home:
             if first_run:
                 save_config(self.cfg)
             else:
-                root.withdraw()   # empezar escondida, solo en la bandeja
+                root.withdraw()   # empezar escondida
+            where = "el icono del Dock" if self.home == "dock" else \
+                    "el icono junto al reloj"
             MessagePopup(root, self.cfg["position"], "Blinker Care activo",
-                         "Ajustes en el icono junto al reloj")
+                         f"Ajustes en {where}")
 
         self.tick()
         self.poll_actions()
 
-    # --- bandeja ----------------------------------------------------------
+    # --- Windows: icono junto al reloj ------------------------------------
     def start_tray(self):
         def do(fn):
             return lambda icon, item: self.actions.put(fn)
@@ -521,6 +634,25 @@ class App:
         self.icon = pystray.Icon("blinker_care", make_tray_image(),
                                  "Blinker Care", menu)
         self.icon.run_detached()
+
+    # --- Mac: Dock y barra de menú ----------------------------------------
+    def setup_mac(self):
+        r = self.root
+        r.createcommand("tk::mac::ReopenApplication", self.show_settings)  # clic en el Dock
+        r.createcommand("tk::mac::ShowPreferences", self.show_settings)    # Cmd + ,
+        r.createcommand("tk::mac::Quit", self.quit)                        # Cmd + Q
+
+        menubar = tk.Menu(r)
+        m = tk.Menu(menubar, tearoff=0)
+        m.add_command(label="Ajustes…", command=self.show_settings)
+        m.add_separator()
+        m.add_command(label="Parpadear ahora", command=self.show_blink)
+        m.add_command(label="Pausa para pararme ahora", command=self.show_break)
+        m.add_command(label="Respirar ahora", command=self.show_breathe)
+        m.add_separator()
+        m.add_command(label="Pausar / Reanudar", command=self.toggle_pause)
+        menubar.add_cascade(label="Recordatorios", menu=m)
+        r.config(menu=menubar)
 
     def poll_actions(self):
         try:
@@ -559,51 +691,55 @@ class App:
                                                         POSITIONS["abajo"]))
         pos = tk.OptionMenu(r, self.pos_var, *POSITIONS.values(),
                             command=self.change_position)
-        pos.configure(bg=PANEL, fg=FG, activebackground=BORDER, activeforeground=FG,
-                      relief="flat", highlightthickness=0, font=(FONT, 10))
-        pos["menu"].configure(bg=PANEL, fg=FG, activebackground=ACCENT,
-                              activeforeground=BG, font=(FONT, 10))
+        if IS_MAC:   # en Mac este menú es nativo (claro): no le cambiamos colores
+            pos.configure(highlightbackground=BG)
+        else:
+            pos.configure(bg=PANEL, fg=FG, activebackground=BORDER,
+                          activeforeground=FG, relief="flat", highlightthickness=0,
+                          font=(FONT, 10))
+            pos["menu"].configure(bg=PANEL, fg=FG, activebackground=ACCENT,
+                                  activeforeground=BG, font=(FONT, 10))
         pos.grid(row=8, column=1, columnspan=2, sticky="w")
 
         checks = tk.Frame(r, bg=BG)
         checks.grid(row=9, column=0, columnspan=3, padx=16, pady=(6, 0), sticky="w")
         self.sound_var = tk.BooleanVar(value=self.cfg["sound"])
         self.autostart_var = tk.BooleanVar(value=get_autostart() is not None)
-        for text, var, cmd in (("Sonido suave", self.sound_var, self.toggle_sound),
-                               ("Abrir al encender el PC", self.autostart_var,
-                                self.toggle_autostart)):
+        for text, var, cmd, enabled in (
+                ("Sonido suave", self.sound_var, self.toggle_sound, True),
+                ("Abrir al encender el computador", self.autostart_var,
+                 self.toggle_autostart, AUTOSTART_OK)):
             tk.Checkbutton(checks, text=text, variable=var, command=cmd,
                            fg=FG, bg=BG, selectcolor=PANEL, activebackground=BG,
-                           activeforeground=FG, font=(FONT, 10)).pack(anchor="w")
-        if not winreg:
-            self.autostart_var.set(False)
+                           activeforeground=FG, highlightthickness=0,
+                           font=(FONT, 10),
+                           state="normal" if enabled else "disabled"
+                           ).pack(anchor="w")
 
         tests = tk.Frame(r, bg=BG)
         tests.grid(row=10, column=0, columnspan=3, padx=20, pady=(14, 0), sticky="we")
         tk.Label(tests, text="Probar:", fg=MUTED, bg=BG, font=(FONT, 10)
                  ).pack(side="left", padx=(0, 6))
-        self.button(tests, "Parpadeo", self.show_blink).pack(side="left")
-        self.button(tests, "Pausa", self.show_break).pack(side="left", padx=6)
-        self.button(tests, "Respiración", self.show_breathe).pack(side="left")
+        FlatButton(tests, "Parpadeo", self.show_blink).pack(side="left")
+        FlatButton(tests, "Pausa", self.show_break).pack(side="left", padx=6)
+        FlatButton(tests, "Respiración", self.show_breathe).pack(side="left")
 
         btns = tk.Frame(r, bg=BG)
         btns.grid(row=11, column=0, columnspan=3, padx=20, pady=(10, 6), sticky="we")
-        self.pause_btn = self.button(btns, "Pausar", self.toggle_pause, primary=True)
+        self.pause_btn = FlatButton(btns, "Pausar", self.toggle_pause, primary=True)
         self.pause_btn.pack(side="left")
 
-        hint = ("Al cerrar esta ventana la app sigue funcionando\n"
-                "en el icono junto al reloj.") if pystray else \
-               ("Mantén esta ventana abierta (minimizada) para recibir avisos.")
+        if self.home == "tray":
+            hint = ("Al cerrar esta ventana la app sigue funcionando\n"
+                    "en el icono junto al reloj.")
+        elif self.home == "dock":
+            hint = ("Al cerrar esta ventana la app sigue funcionando.\n"
+                    "Vuelve a abrirla con el icono del Dock.")
+        else:
+            hint = "Mantén esta ventana abierta (minimizada) para recibir avisos."
         tk.Label(r, text=hint, fg=MUTED, bg=BG, font=(FONT, 9), justify="left"
                  ).grid(row=12, column=0, columnspan=3, padx=20, pady=(0, 14),
                         sticky="w")
-
-    def button(self, parent, text, cmd, primary=False):
-        return tk.Button(parent, text=text, command=cmd, relief="flat",
-                         bg=ACCENT if primary else PANEL,
-                         fg=BG if primary else FG,
-                         activebackground=ACCENT, activeforeground=BG,
-                         cursor="hand2", font=(FONT, 10), padx=12, pady=4)
 
     def add_row(self, row, text, key, lo, hi, inc, unit, on_change):
         tk.Label(self.root, text=text, fg=FG, bg=BG, font=(FONT, 11)
@@ -615,7 +751,7 @@ class App:
         tk.Spinbox(frame, from_=lo, to=hi, increment=inc, textvariable=var,
                    width=5, font=(FONT, 11), justify="center", relief="flat",
                    bg=PANEL, fg=FG, buttonbackground=PANEL,
-                   insertbackground=FG).pack(side="left")
+                   insertbackground=FG, highlightthickness=0).pack(side="left")
         var.set(f"{self.cfg[key]:g}")
         if unit:
             tk.Label(frame, text=unit, fg=MUTED, bg=BG, font=(FONT, 10)
@@ -646,7 +782,7 @@ class App:
         self.root.focus_force()
 
     def hide_settings(self):
-        if self.icon:
+        if self.home:
             self.root.withdraw()
         else:
             self.quit()
@@ -685,8 +821,8 @@ class App:
             self.icon.update_menu()
 
     def beep(self):
-        if self.cfg["sound"] and winsound:
-            winsound.MessageBeep(winsound.MB_ICONASTERISK)
+        if self.cfg["sound"]:
+            play_sound("soft")
 
     def replace_popup(self, popup):
         """Solo un pop-up a la vez."""
@@ -704,8 +840,7 @@ class App:
     def show_break(self):
         if self.busy:
             return
-        if winsound:   # esta siempre suena: es la importante
-            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        play_sound("alert")   # esta siempre suena: es la importante
         self.replace_popup(None)
         self.busy = True
         BreakOverlay(self.root, self.cfg["break_length"] * 60,
@@ -786,14 +921,25 @@ class App:
         self.root.destroy()
 
 
-def main():
-    # Texto nítido en pantallas con escalado (Windows)
+def enable_dpi_awareness():
+    """Windows: texto nítido en pantallas con escalado."""
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
 
+
+def setup_root(root):
+    """Mac: Tk mide los puntos a 72 por pulgada; lo igualamos a Windows (96)
+    para que textos y dibujos tengan el mismo tamaño en ambos sistemas."""
+    if IS_MAC:
+        root.tk.call("tk", "scaling", 96 / 72)
+
+
+def main():
+    enable_dpi_awareness()
     root = tk.Tk()
+    setup_root(root)
     App(root)
     root.mainloop()
 

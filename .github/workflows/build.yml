@@ -1,0 +1,93 @@
+# Prueba y construye Blinker Care en Windows y Mac (en computadores de GitHub).
+#  - Manual (pestaña Actions → Build → Run workflow): solo prueba y construye.
+#  - Al subir una etiqueta vX.Y.Z: además publica la versión en Releases.
+name: Build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            asset: BlinkerCare-windows.exe
+          - os: macos-latest
+            asset: BlinkerCare-mac.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Crear iconos
+        run: python make_icon.py
+
+      - name: Prueba (abre la app unos segundos y saca capturas)
+        run: python tests/smoke_test.py --screenshots screenshots
+
+      - name: Guardar capturas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capturas-${{ runner.os }}
+          path: screenshots
+          if-no-files-found: ignore
+
+      - name: Construir .exe (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          python -m PyInstaller --noconfirm --onefile --windowed --name BlinkerCare \
+            --icon assets/icon.ico --hidden-import pystray._win32 blinker_care.py
+          cp dist/BlinkerCare.exe "${{ matrix.asset }}"
+
+      - name: Construir .app (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          python -m PyInstaller --noconfirm --windowed --name BlinkerCare \
+            --icon assets/icon.png --osx-bundle-identifier com.blinkercare.app \
+            blinker_care.py
+          ditto -c -k --keepParent dist/BlinkerCare.app "${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: BlinkerCare-*
+          path: out
+          merge-multiple: true
+
+      - name: Publicar en Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          NOTES="release-notes/$TAG.md"
+          if [ -f "$NOTES" ]; then ARGS=(--notes-file "$NOTES"); else ARGS=(--generate-notes); fi
+          gh release create "$TAG" out/* --title "Blinker Care ${TAG#v}" "${ARGS[@]}"
