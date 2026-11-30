@@ -13,6 +13,17 @@ Cada cierto tiempo te recuerda:
 La pausa para pararte avisa 30 segundos antes, se puede posponer 5 minutos **una sola vez**,
 y tiene un "Saltar esta vez" para emergencias.
 
+### Mis recordatorios
+
+Además puedes anotar tus propios recordatorios (gotas, pastillas, agua, lo que sea) en
+**Ajustes → Mis recordatorios → + Añadir**:
+- Nombre, una nota (ej: "1 gota en cada ojo") y un icono.
+- **Cada X horas** o **una vez al día** a una hora fija.
+- **Durante X días** (0 = siempre); al terminar quedan marcados como "terminado".
+
+El aviso se queda en pantalla hasta que pulses **Hecho** (el siguiente se cuenta desde ahí)
+o **En 10 min**. Siguen funcionando aunque pongas en pausa los avisos de los ojos.
+
 Todo se configura en **Ajustes**, incluida la opción **"Abrir al encender el computador"**:
 - **Windows:** clic derecho en el icono del ojo junto al reloj → Ajustes.
 - **Mac:** clic en el icono de la app en el Dock (o `Cmd + ,`).

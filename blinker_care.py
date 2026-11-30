@@ -8,10 +8,14 @@ Funciona en Windows y macOS:
 Cada cierto tiempo aparece un pop-up pequeño a la derecha, y cada 20 minutos
 una pausa a pantalla completa para pararte y mirar lejos.
 
+Además puedes anotar tus propios recordatorios (gotas, pastillas, agua...)
+cada X horas o una vez al día, durante los días que quieras.
+
 Ejecutar:  python blinker_care.py
 (en Windows también: doble clic en "Iniciar Blinker Care.bat", sin consola)
 """
 import ctypes
+import datetime as dt
 import json
 import math
 import os
@@ -67,8 +71,28 @@ DEFAULTS = {
     # "abajo" o "arriba" (siempre a la derecha). En Mac, arriba como las notificaciones
     "position": "arriba" if IS_MAC else "abajo",
     "sound": False,           # sonido suave al recordar
+    "reminders": [],          # tus recordatorios personales (ver REMINDER_DEFAULTS)
 }
 POSITIONS = {"abajo": "Abajo a la derecha", "arriba": "Arriba a la derecha"}
+
+# Un recordatorio personal
+REMINDER_DEFAULTS = {
+    "id": "",
+    "name": "",          # "Gotas para los ojos"
+    "note": "",          # "1 gota en cada ojo"
+    "icon": "gota",      # ver ICONS
+    "mode": "horas",     # "horas" (cada X horas) o "diario" (una vez al día)
+    "hours": 4.0,        # modo "horas": cada cuántas horas
+    "time": "09:00",     # modo "diario": a qué hora
+    "until": "",         # último día (AAAA-MM-DD); vacío = para siempre
+    "next": 0.0,         # cuándo toca la próxima vez (segundos desde 1970)
+}
+ICONS = {"gota": "Gotas", "ojo": "Ojos", "pastilla": "Pastilla",
+         "agua": "Agua", "sol": "Mañana", "corazon": "Salud"}
+MONTHS = ("ene", "feb", "mar", "abr", "may", "jun",
+          "jul", "ago", "sep", "oct", "nov", "dic")
+SNOOZE_MINUTES = 10
+ERROR = "#e5848a"
 
 # Colores (tema oscuro, cómodo para la vista)
 BG = "#1e2430"
@@ -117,8 +141,21 @@ def load_config():
             saved = json.load(f)
         # solo las opciones que existen (ignora las de versiones antiguas)
         cfg.update({k: v for k, v in saved.items() if k in DEFAULTS})
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):
         pass
+    # recordatorios: completar campos que falten y descartar los dañados
+    reminders = []
+    for i, r in enumerate(cfg.get("reminders") or []):
+        if not isinstance(r, dict) or not r.get("name"):
+            continue
+        r = {**REMINDER_DEFAULTS, **r}
+        try:
+            r["next"], r["hours"] = float(r["next"]), float(r["hours"])
+        except (TypeError, ValueError):
+            continue
+        r["id"] = r["id"] or f"r{i}"
+        reminders.append(r)
+    cfg["reminders"] = reminders
     return cfg
 
 
@@ -230,6 +267,132 @@ def ease(p):
 
 
 # ---------------------------------------------------------------------------
+# Recordatorios personales: cálculo de horarios
+# ---------------------------------------------------------------------------
+def parse_hhmm(text):
+    """'8:30' -> (8, 30). None si no es una hora válida."""
+    try:
+        h, m = str(text).strip().replace(".", ":").split(":")
+        h, m = int(h), int(m)
+    except ValueError:
+        return None
+    return (h, m) if 0 <= h < 24 and 0 <= m < 60 else None
+
+
+def next_at(hm, after):
+    """La próxima vez que el reloj marque hh:mm, después del momento `after`."""
+    base = dt.datetime.fromtimestamp(after)
+    t = base.replace(hour=hm[0], minute=hm[1], second=0, microsecond=0)
+    if t.timestamp() <= after:
+        t += dt.timedelta(days=1)
+    return t.timestamp()
+
+
+def reminder_next(r, now):
+    """Cuándo toca de nuevo, si lo acabas de hacer ahora."""
+    if r["mode"] == "diario":
+        return next_at(parse_hhmm(r["time"]) or (9, 0), now)
+    return now + max(0.25, r["hours"]) * 3600
+
+
+def reminder_active(r):
+    """False cuando ya pasó su último día."""
+    try:
+        last = dt.date.fromisoformat(r["until"]) if r["until"] else None
+    except ValueError:
+        last = None
+    return last is None or dt.date.fromtimestamp(r["next"]) <= last
+
+
+def short_date(d):
+    return f"{d.day} {MONTHS[d.month - 1]}"
+
+
+def when_text(ts, now=None):
+    now = time.time() if now is None else now
+    if ts <= now:
+        return "ahora"
+    d = dt.datetime.fromtimestamp(ts)
+    today = dt.date.fromtimestamp(now)
+    hm = d.strftime("%H:%M")
+    if d.date() == today:
+        return f"hoy {hm}"
+    if d.date() == today + dt.timedelta(days=1):
+        return f"mañana {hm}"
+    return f"{short_date(d)} {hm}"
+
+
+def describe_reminder(r):
+    """'Cada 4 h · próxima hoy 14:30 · hasta 14 dic'"""
+    if r["mode"] == "diario":
+        parts = [f"Todos los días {r['time']}"]
+    else:
+        parts = [f"Cada {r['hours']:g} h"]
+    if not reminder_active(r):
+        return parts[0] + " · terminado"
+    parts.append("próxima " + when_text(r["next"]))
+    if r["until"]:
+        try:
+            parts.append("hasta el " + short_date(dt.date.fromisoformat(r["until"])))
+        except ValueError:
+            pass
+    return " · ".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Iconos dibujados (sin emojis: así se ven igual en Windows y Mac)
+# ---------------------------------------------------------------------------
+def draw_icon(c, kind, cx, cy, size, color=ACCENT, bg=PANEL, tag="icon"):
+    """Dibuja un icono de unos `size` píxeles centrado en (cx, cy)."""
+    h = size / 2
+    lw = max(1, round(size * 0.09))
+    if kind == "ojo":
+        c.create_oval(cx - h, cy - h * 0.55, cx + h, cy + h * 0.55,
+                      outline=color, width=lw, tags=tag)
+        r = h * 0.3
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=color, outline="", tags=tag)
+    elif kind == "pastilla":
+        a = h * 0.5
+        c.create_line(cx - a, cy + a, cx + a, cy - a, width=max(2, round(h * 0.7)),
+                      capstyle="round", fill=color, tags=tag)
+        d = h * 0.3   # raya del medio
+        c.create_line(cx - d, cy - d, cx + d, cy + d, width=max(1, round(size * 0.07)),
+                      fill=bg, tags=tag)
+    elif kind == "agua":
+        c.create_polygon(cx - h * 0.62, cy - h * 0.85, cx + h * 0.62, cy - h * 0.85,
+                         cx + h * 0.45, cy + h * 0.9, cx - h * 0.45, cy + h * 0.9,
+                         outline=color, fill=bg, width=lw, joinstyle="round", tags=tag)
+        c.create_polygon(cx - h * 0.48, cy - h * 0.05, cx + h * 0.48, cy - h * 0.05,
+                         cx + h * 0.38, cy + h * 0.78, cx - h * 0.38, cy + h * 0.78,
+                         fill=color, outline="", tags=tag)
+    elif kind == "sol":
+        r = h * 0.42
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=color, outline="", tags=tag)
+        for i in range(8):
+            ang = i * math.pi / 4
+            cs, sn = math.cos(ang), math.sin(ang)
+            c.create_line(cx + cs * h * 0.62, cy + sn * h * 0.62,
+                          cx + cs * h * 0.95, cy + sn * h * 0.95,
+                          width=lw, capstyle="round", fill=color, tags=tag)
+    elif kind == "corazon":
+        r = h * 0.44
+        for sx in (-1, 1):
+            x = cx + sx * h * 0.4
+            c.create_oval(x - r, cy - h * 0.32 - r, x + r, cy - h * 0.32 + r,
+                          fill=color, outline="", tags=tag)
+        c.create_polygon(cx - h * 0.83, cy - h * 0.2, cx + h * 0.83, cy - h * 0.2,
+                         cx, cy + h * 0.85, fill=color, outline="", tags=tag)
+    else:   # "gota"
+        c.create_polygon(cx, cy - h, cx, cy - h,
+                         cx + h * 0.68, cy + h * 0.2, cx + h * 0.68, cy + h * 1.0,
+                         cx - h * 0.68, cy + h * 1.0, cx - h * 0.68, cy + h * 0.2,
+                         smooth=True, fill=color, outline="", tags=tag)
+        r = h * 0.13
+        x, y = cx - h * 0.25, cy + h * 0.4
+        c.create_oval(x - r, y - r, x + r, y + r, fill=bg, outline="", tags=tag)
+
+
+# ---------------------------------------------------------------------------
 # Botón plano: un Label que se comporta como botón.
 # (En Mac, tk.Button ignora los colores y se vería blanco con texto blanco.)
 # ---------------------------------------------------------------------------
@@ -269,14 +432,9 @@ class RightPopup(tk.Toplevel):
 
         # Escalado de pantalla (125 %, 150 %...): agrandar todo en proporción
         self.s = ui_scale(self)
+        self.position = position
         w, h = self.px(self.W), self.px(self.H)
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = sw - w - self.px(16)
-        if position == "arriba":
-            y = self.px(MARGIN_TOP)
-        else:
-            y = sh - h - self.px(MARGIN_BOTTOM)
-        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.place_at(h)
 
         # Izquierda: dibujo animado.  Derecha: textos (centrados en vertical).
         self.canvas = tk.Canvas(self, width=self.px(100), height=h, bg=PANEL,
@@ -298,6 +456,24 @@ class RightPopup(tk.Toplevel):
     def px(self, v):
         """Convierte un tamaño "de diseño" a píxeles reales de la pantalla."""
         return int(round(v * self.s))
+
+    def place_at(self, h):
+        w = self.px(self.W)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        x = sw - w - self.px(16)
+        if self.position == "arriba":
+            y = self.px(MARGIN_TOP)
+        else:
+            y = sh - h - self.px(MARGIN_BOTTOM)
+        self.geometry(f"{w}x{h}+{x}+{y}")
+
+    def fit_height(self):
+        """Agranda el pop-up si el texto no cabe."""
+        self.update_idletasks()
+        h = max(self.px(self.H), self.text_box.winfo_reqheight() + self.px(24))
+        self.place_at(h)
+        self.canvas.configure(height=h)
+        self.cy = h / 2
 
     def label(self, text="", size=10, bold=False, color=FG):
         lbl = tk.Label(self.text_box, text=text, fg=color, bg=PANEL, anchor="w",
@@ -561,6 +737,266 @@ class BreathePopup(RightPopup):
         self.after(30, self.animate)
 
 
+class ReminderPopup(RightPopup):
+    """Tu recordatorio personal. Se queda en pantalla hasta que respondas."""
+    W, H = 320, 120
+
+    def __init__(self, master, position, reminder, on_done, on_snooze):
+        super().__init__(master, position)
+        self.reminder = reminder
+        self.on_done, self.on_snooze = on_done, on_snooze
+        wrap = self.px(195)
+        self.label(reminder["name"], 13, bold=True).configure(wraplength=wrap,
+                                                              justify="left")
+        if reminder["note"]:
+            self.label(reminder["note"], 10, color=MUTED).configure(wraplength=wrap,
+                                                                    justify="left")
+        row = tk.Frame(self.text_box, bg=PANEL)
+        row.pack(anchor="w", pady=(self.px(8), 0))
+        self.done_btn = FlatButton(row, "Hecho", lambda: self.close(self.on_done),
+                                   primary=True, size=10, bold=True,
+                                   padx=self.px(12), pady=self.px(2))
+        self.done_btn.pack(side="left")
+        self.snooze_btn = FlatButton(row, f"En {SNOOZE_MINUTES} min",
+                                     lambda: self.close(self.on_snooze), size=10,
+                                     padx=self.px(10), pady=self.px(2))
+        self.snooze_btn.configure(bg=BORDER)
+        self.snooze_btn.normal = BORDER
+        self.snooze_btn.hover = MUTED
+        self.snooze_btn.pack(side="left", padx=(self.px(6), 0))
+        self.fit_height()
+        self.animate()
+
+    def close(self, callback=None):
+        """Cerrar con la × (o si otra pausa lo tapa) = recordar en 10 min."""
+        if not self.closed:
+            super().close()
+            (callback or self.on_snooze)()
+
+    def animate(self):
+        if self.closed:
+            return
+        t = self.elapsed()
+        self.attributes("-alpha", min(1.0, t / 0.3) * 0.97)
+        k = 1 + 0.07 * math.sin(t * 3)   # late suavemente
+        self.canvas.delete("icon")
+        draw_icon(self.canvas, self.reminder["icon"], self.cx, self.cy,
+                  self.px(46) * k)
+        self.after(40, self.animate)
+
+
+class ReminderEditor(tk.Toplevel):
+    """Ventana para crear o editar un recordatorio personal."""
+
+    def __init__(self, master, reminder, on_save):
+        super().__init__(master)
+        self.on_save = on_save
+        self.orig = reminder
+        r = reminder or dict(REMINDER_DEFAULTS)
+        self.s = ui_scale(self)
+        self.title("Editar recordatorio" if reminder else "Nuevo recordatorio")
+        self.configure(bg=BG, padx=20, pady=16)
+        self.resizable(False, False)
+        self.transient(master)
+
+        def lbl(row, text):
+            tk.Label(self, text=text, fg=FG, bg=BG, font=F(11)
+                     ).grid(row=row, column=0, sticky="w", padx=(0, 12), pady=5)
+
+        def entry(parent, var, width):
+            return tk.Entry(parent, textvariable=var, width=width, font=F(11),
+                            bg=PANEL, fg=FG, insertbackground=FG, relief="flat",
+                            highlightthickness=1, highlightbackground=BORDER,
+                            highlightcolor=ACCENT)
+
+        def spin(parent, var, lo, hi, inc):
+            return tk.Spinbox(parent, from_=lo, to=hi, increment=inc,
+                              textvariable=var, width=5, font=F(11),
+                              justify="center", relief="flat", bg=PANEL, fg=FG,
+                              buttonbackground=PANEL, insertbackground=FG,
+                              highlightthickness=0)
+
+        def muted(parent, text):
+            return tk.Label(parent, text=text, fg=MUTED, bg=BG, font=F(10))
+
+        tk.Label(self, text="Editar recordatorio" if reminder else "Nuevo recordatorio",
+                 fg=FG, bg=BG, font=F(15, "bold")
+                 ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        lbl(1, "Nombre")
+        self.name_var = tk.StringVar(value=r["name"])
+        self.name_entry = entry(self, self.name_var, 30)
+        self.name_entry.grid(row=1, column=1, sticky="w")
+        lbl(2, "Nota")
+        self.note_var = tk.StringVar(value=r["note"])
+        entry(self, self.note_var, 30).grid(row=2, column=1, sticky="w")
+        muted(self, "Ej: 1 gota en cada ojo").grid(row=3, column=1, sticky="w")
+
+        # Iconos para elegir
+        lbl(4, "Icono")
+        icons = tk.Frame(self, bg=BG)
+        icons.grid(row=4, column=1, sticky="w", pady=4)
+        self.icon = r["icon"] if r["icon"] in ICONS else "gota"
+        self.icon_canvases = {}
+        d = int(round(40 * self.s))
+        for kind in ICONS:
+            c = tk.Canvas(icons, width=d, height=d, bg=PANEL, cursor="hand2",
+                          highlightthickness=2)
+            c.pack(side="left", padx=(0, 4))
+            draw_icon(c, kind, d / 2, d / 2, d * 0.55)
+            c.bind("<Button-1>", lambda e, k=kind: self.pick_icon(k))
+            self.icon_canvases[kind] = c
+        self.pick_icon(self.icon)
+
+        # Cada cuánto
+        lbl(5, "Repetir")
+        rep = tk.Frame(self, bg=BG)
+        rep.grid(row=5, column=1, sticky="w")
+        self.mode_var = tk.StringVar(value=r["mode"])
+        radio = dict(variable=self.mode_var, command=self.mode_changed, fg=FG, bg=BG,
+                     selectcolor=PANEL, activebackground=BG, activeforeground=FG,
+                     highlightthickness=0, font=F(11))
+        tk.Radiobutton(rep, text="Cada", value="horas", **radio).pack(side="left")
+        self.hours_var = tk.StringVar(value=f"{r['hours']:g}")
+        spin(rep, self.hours_var, 0.5, 48, 0.5).pack(side="left")
+        muted(rep, "horas").pack(side="left", padx=(4, 14))
+        tk.Radiobutton(rep, text="Una vez al día", value="diario",
+                       **radio).pack(side="left")
+
+        # A qué hora
+        self.time_lbl = tk.Label(self, fg=FG, bg=BG, font=F(11))
+        self.time_lbl.grid(row=6, column=0, sticky="w", padx=(0, 12), pady=5)
+        tf = tk.Frame(self, bg=BG)
+        tf.grid(row=6, column=1, sticky="w")
+        if reminder and r["mode"] == "horas":
+            start = dt.datetime.fromtimestamp(max(r["next"], time.time()))
+            hhmm = start.strftime("%H:%M")
+        elif reminder:
+            hhmm = r["time"]
+        else:
+            hhmm = self.suggest_time()
+        self.time_var = tk.StringVar(value=hhmm)
+        self.time_touched = bool(reminder)
+        entry(tf, self.time_var, 6).pack(side="left")
+        self.time_hint = muted(tf, "")
+        self.time_hint.pack(side="left", padx=8)
+        self.time_var.trace_add("write", self.time_typed)
+        self.hours_var.trace_add("write", lambda *a: self.mode_changed())
+
+        # Por cuántos días
+        lbl(7, "Durante")
+        df = tk.Frame(self, bg=BG)
+        df.grid(row=7, column=1, sticky="w")
+        days = 0
+        if r["until"]:
+            try:
+                left = (dt.date.fromisoformat(r["until"]) - dt.date.today()).days + 1
+                days = max(1, left)
+            except ValueError:
+                pass
+        self.days_var = tk.StringVar(value=str(days))
+        spin(df, self.days_var, 0, 365, 1).pack(side="left")
+        muted(df, "días   (0 = siempre)").pack(side="left", padx=4)
+
+        self.error_lbl = tk.Label(self, fg=ERROR, bg=BG, font=F(10))
+        self.error_lbl.grid(row=8, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        btns = tk.Frame(self, bg=BG)
+        btns.grid(row=9, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        FlatButton(btns, "Cancelar", self.destroy).pack(side="left", padx=(0, 6))
+        self.save_btn = FlatButton(btns, "Guardar", self.save, primary=True, bold=True)
+        self.save_btn.pack(side="left")
+
+        self.mode_changed()
+        self.bind("<Return>", lambda e: self.save())
+        self.bind("<Escape>", lambda e: self.destroy())
+
+        # A la derecha de la ventana de ajustes (sin salirse de la pantalla)
+        self.update_idletasks()
+        x = master.winfo_rootx() + master.winfo_width() + 12
+        x = min(x, self.winfo_screenwidth() - self.winfo_reqwidth() - 12)
+        y = max(0, master.winfo_rooty())
+        self.geometry(f"+{max(0, x)}+{y}")
+        self.lift()
+        self.name_entry.focus_set()
+
+    def suggest_time(self):
+        """Hora sugerida: si es cada X horas, la próxima toma; si es diario, 09:00."""
+        if getattr(self, "mode_var", None) and self.mode_var.get() == "diario":
+            return "09:00"
+        try:
+            hours = float(self.hours_var.get().replace(",", "."))
+        except (AttributeError, ValueError):
+            hours = REMINDER_DEFAULTS["hours"]
+        t = dt.datetime.now() + dt.timedelta(hours=max(0.25, min(hours, 48)))
+        t += dt.timedelta(minutes=(5 - t.minute % 5) % 5)   # redondear a 5 min
+        return t.strftime("%H:%M")
+
+    def time_typed(self, *_):
+        if not self.setting_time:
+            self.time_touched = True
+
+    setting_time = False
+
+    def mode_changed(self):
+        daily = self.mode_var.get() == "diario"
+        self.time_lbl.configure(text="Todos los días a las" if daily
+                                else "Primera vez a las")
+        self.time_hint.configure(text="(ej: 08:30)" if daily
+                                 else "y luego cada X horas")
+        if not self.time_touched:
+            self.setting_time = True
+            self.time_var.set(self.suggest_time())
+            self.setting_time = False
+
+    def pick_icon(self, kind):
+        self.icon = kind
+        for k, c in self.icon_canvases.items():
+            c.configure(highlightbackground=ACCENT if k == kind else BG,
+                        highlightcolor=ACCENT if k == kind else BG)
+
+    def error(self, text):
+        self.error_lbl.configure(text=text)
+
+    def save(self):
+        name = self.name_var.get().strip()
+        if not name:
+            return self.error("Escribe un nombre")
+        mode = self.mode_var.get()
+        try:
+            hours = float(self.hours_var.get().replace(",", "."))
+        except ValueError:
+            hours = -1
+        if mode == "horas" and not 0.25 <= hours <= 48:
+            return self.error("Las horas tienen que ir de 0,5 a 48")
+        hm = parse_hhmm(self.time_var.get())
+        if hm is None:
+            return self.error("La hora no es válida (ej: 08:30)")
+        try:
+            days = int(float(self.days_var.get().replace(",", ".")))
+        except ValueError:
+            days = -1
+        if not 0 <= days <= 365:
+            return self.error("Los días tienen que ir de 0 a 365")
+
+        r = dict(self.orig or REMINDER_DEFAULTS)
+        r.update(
+            id=r["id"] or f"r{int(time.time() * 1000)}",
+            name=name,
+            note=self.note_var.get().strip(),
+            icon=self.icon,
+            mode=mode,
+            hours=hours if mode == "horas" else r["hours"],
+            time=f"{hm[0]:02d}:{hm[1]:02d}",
+            until=(dt.date.today() + dt.timedelta(days=days - 1)).isoformat()
+            if days else "",
+            # si la hora es de hace un par de minutos, avisar ya
+            next=next_at(hm, time.time() - 120),
+        )
+        self.destroy()
+        self.on_save(r)
+
+
 # ---------------------------------------------------------------------------
 # Icono de la bandeja del sistema (solo Windows)
 # ---------------------------------------------------------------------------
@@ -734,8 +1170,19 @@ class App:
                            state="normal" if enabled else "disabled"
                            ).pack(anchor="w")
 
+        # Mis recordatorios (gotas, pastillas, agua...)
+        head = tk.Frame(r, bg=BG)
+        head.grid(row=10, column=0, columnspan=3, padx=20, pady=(18, 6), sticky="we")
+        tk.Label(head, text="Mis recordatorios", fg=FG, bg=BG,
+                 font=F(12, "bold")).pack(side="left")
+        FlatButton(head, "+ Añadir", lambda: self.edit_reminder(None),
+                   primary=True, size=9, bold=True).pack(side="right")
+        self.rem_list = tk.Frame(r, bg=BG)
+        self.rem_list.grid(row=11, column=0, columnspan=3, padx=20, sticky="we")
+        self.refresh_reminders()
+
         tests = tk.Frame(r, bg=BG)
-        tests.grid(row=10, column=0, columnspan=3, padx=20, pady=(14, 0), sticky="we")
+        tests.grid(row=12, column=0, columnspan=3, padx=20, pady=(14, 0), sticky="we")
         tk.Label(tests, text="Probar:", fg=MUTED, bg=BG, font=F(10)
                  ).pack(side="left", padx=(0, 6))
         FlatButton(tests, "Parpadeo", self.show_blink).pack(side="left")
@@ -743,7 +1190,7 @@ class App:
         FlatButton(tests, "Respiración", self.show_breathe).pack(side="left")
 
         btns = tk.Frame(r, bg=BG)
-        btns.grid(row=11, column=0, columnspan=3, padx=20, pady=(10, 6), sticky="we")
+        btns.grid(row=13, column=0, columnspan=3, padx=20, pady=(10, 6), sticky="we")
         self.pause_btn = FlatButton(btns, "Pausar", self.toggle_pause, primary=True)
         self.pause_btn.pack(side="left")
 
@@ -756,7 +1203,7 @@ class App:
         else:
             hint = "Mantén esta ventana abierta (minimizada) para recibir avisos."
         tk.Label(r, text=hint, fg=MUTED, bg=BG, font=F(9), justify="left"
-                 ).grid(row=12, column=0, columnspan=3, padx=20, pady=(0, 14),
+                 ).grid(row=14, column=0, columnspan=3, padx=20, pady=(0, 14),
                         sticky="w")
 
     def add_row(self, row, text, key, lo, hi, inc, unit, on_change):
@@ -794,7 +1241,122 @@ class App:
         status.grid(row=row, column=2, padx=(8, 20), sticky="e")
         return status
 
+    # --- mis recordatorios --------------------------------------------------
+    def refresh_reminders(self):
+        for w in self.rem_list.winfo_children():
+            w.destroy()
+        if not self.cfg["reminders"]:
+            tk.Label(self.rem_list, fg=MUTED, bg=BG, font=F(10), justify="left",
+                     text="Anota gotas, pastillas, agua... lo que necesites\n"
+                          "recordar cada X horas o una vez al día."
+                     ).pack(anchor="w")
+            return
+        d = int(round(32 * ui_scale(self.root)))
+        wrap = int(round(250 * ui_scale(self.root)))
+        for r in self.cfg["reminders"]:
+            active = reminder_active(r)
+            row = tk.Frame(self.rem_list, bg=PANEL, padx=8, pady=6)
+            row.pack(fill="x", pady=2)
+            c = tk.Canvas(row, width=d, height=d, bg=PANEL, highlightthickness=0)
+            c.pack(side="left", padx=(0, 10))
+            draw_icon(c, r["icon"], d / 2, d / 2, d * 0.75,
+                      color=ACCENT if active else MUTED)
+
+            actions = tk.Frame(row, bg=PANEL)
+            actions.pack(side="right", padx=(8, 0))
+            edit = tk.Label(actions, text="Editar", fg=ACCENT, bg=PANEL,
+                            font=F(9, "underline"), cursor="hand2")
+            edit.pack(anchor="e")
+            edit.bind("<Button-1>", lambda e, r=r: self.edit_reminder(r))
+            delete = tk.Label(actions, text="Borrar", fg=MUTED, bg=PANEL,
+                              font=F(9, "underline"), cursor="hand2")
+            delete.pack(anchor="e")
+            delete.bind("<Button-1>",
+                        lambda e, lbl=delete, rid=r["id"]: self.ask_delete(lbl, rid))
+
+            texts = tk.Frame(row, bg=PANEL)
+            texts.pack(side="left", fill="x", expand=True)
+            tk.Label(texts, text=r["name"], fg=FG if active else MUTED, bg=PANEL,
+                     font=F(11, "bold"), anchor="w", justify="left",
+                     wraplength=wrap).pack(fill="x")
+            if r["note"]:
+                tk.Label(texts, text=r["note"], fg=MUTED, bg=PANEL, font=F(9),
+                         anchor="w", justify="left", wraplength=wrap).pack(fill="x")
+            tk.Label(texts, text=describe_reminder(r), bg=PANEL, font=F(9),
+                     fg=ACCENT if active else MUTED, anchor="w", justify="left",
+                     wraplength=wrap).pack(fill="x")
+
+    def find_reminder(self, rid):
+        for r in self.cfg["reminders"]:
+            if r["id"] == rid:
+                return r
+        return None
+
+    def edit_reminder(self, reminder):
+        for w in self.root.winfo_children():   # solo un editor a la vez
+            if isinstance(w, ReminderEditor):
+                w.destroy()
+        ReminderEditor(self.root, reminder, self.save_reminder)
+
+    def save_reminder(self, new):
+        rems = self.cfg["reminders"]
+        for i, r in enumerate(rems):
+            if r["id"] == new["id"]:
+                rems[i] = new
+                break
+        else:
+            rems.append(new)
+        self.reminders_changed()
+
+    def ask_delete(self, lbl, rid):
+        if lbl.cget("text") == "Borrar":
+            lbl.configure(text="¿Seguro?", fg=ERROR)
+        else:
+            self.cfg["reminders"] = [r for r in self.cfg["reminders"]
+                                     if r["id"] != rid]
+            self.reminders_changed()
+
+    def reminders_changed(self):
+        save_config(self.cfg)
+        self.refresh_reminders()
+
+    def reminder_open(self):
+        return isinstance(self.popup, ReminderPopup) and not self.popup.closed
+
+    def check_reminders(self):
+        """Muestra el recordatorio que toque (uno a la vez)."""
+        if self.busy or self.reminder_open():
+            return
+        now = time.time()
+        due = [r for r in self.cfg["reminders"]
+               if r["next"] <= now and reminder_active(r)]
+        if not due:
+            return
+        r = min(due, key=lambda r: r["next"])
+        rid = r["id"]
+        play_sound("soft")   # siempre suena: no te lo puedes saltar
+        self.replace_popup(ReminderPopup(
+            self.root, self.cfg["position"], r,
+            on_done=lambda: self.reminder_answered(rid, done=True),
+            on_snooze=lambda: self.reminder_answered(rid, done=False)))
+
+    def reminder_answered(self, rid, done):
+        r = self.find_reminder(rid)
+        if r is None:   # lo borraste mientras estaba en pantalla
+            return
+        now = time.time()
+        r["next"] = reminder_next(r, now) if done else now + SNOOZE_MINUTES * 60
+        self.reminders_changed()
+
+    def next_reminder_text(self):
+        active = [r for r in self.cfg["reminders"] if reminder_active(r)]
+        if not active:
+            return ""
+        r = min(active, key=lambda r: r["next"])
+        return f"\n{r['name'][:30]}: {when_text(r['next'])}"
+
     def show_settings(self):
+        self.refresh_reminders()   # para que "próxima ..." esté al día
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
@@ -850,7 +1412,7 @@ class App:
         self.popup = popup
 
     def show_blink(self):
-        if self.busy:
+        if self.busy or self.reminder_open():   # no tapar tu recordatorio
             return
         self.beep()
         self.replace_popup(BlinkPopup(self.root, self.cfg["position"]))
@@ -905,15 +1467,18 @@ class App:
             if self.break_left <= 0:      # la pausa para pararse va primero
                 self.show_break()
             elif self.breathe_left <= 0:
-                self.reset_breathe()
-                self.show_breathe()
+                if not self.reminder_open():   # si no, espera a que respondas
+                    self.reset_breathe()
+                    self.show_breathe()
             elif self.blink_left <= 0:
                 self.reset_blink()
                 self.show_blink()
-            elif 29 < self.break_left <= 30:   # aviso previo
-                self.replace_popup(MessagePopup(
+            elif 29 < self.break_left <= 30 and not self.reminder_open():
+                self.replace_popup(MessagePopup(   # aviso previo
                     self.root, self.cfg["position"], "Pausa en 30 segundos",
                     "Termina lo que estás haciendo"))
+        # Tus recordatorios siguen aunque pongas en pausa los de los ojos
+        self.check_reminders()
 
         statuses = (self.blink_status, self.break_status, self.breathe_status)
         if self.running:
@@ -929,7 +1494,8 @@ class App:
                 lbl.configure(text="En pausa", fg=MUTED)
             tooltip = "Blinker Care (en pausa)"
         if self.icon:
-            self.icon.title = tooltip
+            # Windows corta el texto del icono a 127 letras
+            self.icon.title = (tooltip + self.next_reminder_text())[:127]
 
         self.root.after(1000, self.tick)
 
