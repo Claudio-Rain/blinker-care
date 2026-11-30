@@ -1304,8 +1304,13 @@ class App:
     def fit_reminder_list(self):
         """Alto de la lista: lo que ocupe, hasta un máximo; si no cabe, scroll."""
         need = self.rem_list.winfo_reqheight()
-        most = int(round(190 * ui_scale(self.root)))
+        s = ui_scale(self.root)
+        # lo que ocupa el resto de la ventana, para no pasarse del alto de pantalla
+        rest = self.root.winfo_reqheight() - self.rem_canvas.winfo_reqheight()
+        room = self.root.winfo_screenheight() - rest - int(round(110 * s))
+        most = max(int(round(90 * s)), min(int(round(260 * s)), room))
         self.rem_canvas.configure(height=min(need, most),
+                                  width=self.rem_list.winfo_reqwidth(),
                                   scrollregion=(0, 0, 0, need))
         if need > most:
             self.rem_scroll.pack(side="right", fill="y", padx=(4, 0))
