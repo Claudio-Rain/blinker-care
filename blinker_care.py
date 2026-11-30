@@ -1177,8 +1177,23 @@ class App:
                  font=F(12, "bold")).pack(side="left")
         FlatButton(head, "+ Añadir", lambda: self.edit_reminder(None),
                    primary=True, size=9, bold=True).pack(side="right")
-        self.rem_list = tk.Frame(r, bg=BG)
-        self.rem_list.grid(row=11, column=0, columnspan=3, padx=20, sticky="we")
+        # La lista tiene scroll para que la ventana no crezca más que la pantalla
+        box = tk.Frame(r, bg=BG)
+        box.grid(row=11, column=0, columnspan=3, padx=20, sticky="we")
+        self.rem_canvas = tk.Canvas(box, bg=BG, highlightthickness=0, width=1,
+                                    height=1)
+        self.rem_scroll = tk.Scrollbar(box, orient="vertical",
+                                       command=self.rem_canvas.yview)
+        self.rem_canvas.configure(yscrollcommand=self.rem_scroll.set)
+        self.rem_canvas.pack(side="left", fill="both", expand=True)
+        self.rem_list = tk.Frame(self.rem_canvas, bg=BG)
+        win = self.rem_canvas.create_window(0, 0, window=self.rem_list, anchor="nw")
+        self.rem_canvas.bind("<Configure>",
+                             lambda e: self.rem_canvas.itemconfigure(win, width=e.width))
+        self.rem_list.bind("<Configure>", lambda e: self.fit_reminder_list())
+        for w in (self.rem_canvas, self.rem_list):
+            w.bind("<Enter>", lambda e: r.bind_all("<MouseWheel>", self.scroll_list))
+            w.bind("<Leave>", lambda e: r.unbind_all("<MouseWheel>"))
         self.refresh_reminders()
 
         tests = tk.Frame(r, bg=BG)
@@ -1285,6 +1300,26 @@ class App:
             tk.Label(texts, text=describe_reminder(r), bg=PANEL, font=F(9),
                      fg=ACCENT if active else MUTED, anchor="w", justify="left",
                      wraplength=wrap).pack(fill="x")
+
+    def fit_reminder_list(self):
+        """Alto de la lista: lo que ocupe, hasta un máximo; si no cabe, scroll."""
+        need = self.rem_list.winfo_reqheight()
+        most = int(round(190 * ui_scale(self.root)))
+        self.rem_canvas.configure(height=min(need, most),
+                                  scrollregion=(0, 0, 0, need))
+        if need > most:
+            self.rem_scroll.pack(side="right", fill="y", padx=(4, 0))
+        else:
+            self.rem_scroll.pack_forget()
+            self.rem_canvas.yview_moveto(0)
+
+    def scroll_list(self, event):
+        if self.rem_list.winfo_reqheight() <= self.rem_canvas.winfo_height():
+            return
+        step = -1 if event.delta > 0 else 1
+        if IS_WIN:
+            step *= max(1, abs(event.delta) // 120)
+        self.rem_canvas.yview_scroll(step, "units")
 
     def find_reminder(self, rid):
         for r in self.cfg["reminders"]:
