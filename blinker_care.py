@@ -421,10 +421,12 @@ class RightPopup(tk.Toplevel):
     W, H = 300, 110
     DURATION = 5.0  # segundos visible
 
-    def __init__(self, master, position, on_closed=None):
+    def __init__(self, master, position, on_closed=None, area=None):
         super().__init__(master)
         self.on_closed = on_closed
         self.closed = False
+        self.area = area     # monitor donde aparece (None = el principal)
+        self.peers = []      # el mismo pop-up en los otros monitores
         self.overrideredirect(True)          # sin barra de título
         self.attributes("-topmost", True)    # siempre encima
         self.attributes("-alpha", 0.0)
@@ -459,12 +461,13 @@ class RightPopup(tk.Toplevel):
 
     def place_at(self, h):
         w = self.px(self.W)
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = sw - w - self.px(16)
+        ax, ay, aw, ah = self.area or (0, 0, self.winfo_screenwidth(),
+                                       self.winfo_screenheight())
+        x = ax + aw - w - self.px(16)
         if self.position == "arriba":
-            y = self.px(MARGIN_TOP)
+            y = ay + self.px(MARGIN_TOP)
         else:
-            y = sh - h - self.px(MARGIN_BOTTOM)
+            y = ay + ah - h - self.px(MARGIN_BOTTOM)
         self.geometry(f"{w}x{h}+{x}+{y}")
 
     def fit_height(self):
@@ -486,6 +489,8 @@ class RightPopup(tk.Toplevel):
 
     def fade(self, t):
         """Aparece y desaparece suavemente. Devuelve False cuando terminó."""
+        if self.closed:   # ya se cerró (por ejemplo, desde otro monitor)
+            return False
         if t >= self.DURATION:
             self.close()
             return False
@@ -497,16 +502,25 @@ class RightPopup(tk.Toplevel):
         if not self.closed:
             self.closed = True
             self.destroy()
+            close_peers(self)
             if self.on_closed:
                 self.on_closed()
+
+
+def close_peers(win):
+    """Cierra las copias de los otros monitores, sin volver a avisar a la app."""
+    for peer in win.peers:
+        if not peer.closed:
+            peer.closed = True
+            peer.destroy()
 
 
 class MessagePopup(RightPopup):
     """Mensaje simple (por ejemplo, al iniciar la app)."""
     DURATION = 5.0
 
-    def __init__(self, master, position, title, message):
-        super().__init__(master, position)
+    def __init__(self, master, position, title, message, area=None):
+        super().__init__(master, position, area=area)
         self.label(title, 12, bold=True)
         self.label(message, 9, color=MUTED).configure(wraplength=self.px(165),
                                                        justify="left")
@@ -528,8 +542,8 @@ class BlinkPopup(RightPopup):
     BLINKS = (0.7, 1.9, 3.1)   # momentos en que el ojo parpadea
     BLINK_LEN = 0.4
 
-    def __init__(self, master, position):
-        super().__init__(master, position)
+    def __init__(self, master, position, area=None):
+        super().__init__(master, position, area=area)
         self.label("Parpadea", 14, bold=True)
         self.label("2 o 3 veces, con calma", 10, color=MUTED)
 
@@ -556,13 +570,39 @@ class BlinkPopup(RightPopup):
         self.after(16, self.animate)
 
 
-def virtual_screen(win):
-    """Rectángulo que cubre TODOS los monitores: (x, y, ancho, alto)."""
+def monitors(win):
+    """Rectángulo (x, y, ancho, alto) de cada monitor, el principal primero.
+    En Windows los encuentra todos; en otros sistemas, solo la pantalla principal."""
+    found = []
     try:
-        m = ctypes.windll.user32.GetSystemMetrics   # solo Windows
-        return m(76), m(77), m(78), m(79)
+        from ctypes import wintypes
+        proc_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p,
+                                       ctypes.c_void_p,
+                                       ctypes.POINTER(wintypes.RECT),
+                                       ctypes.c_void_p)
+
+        def add(_mon, _dc, rect, _data):
+            r = rect.contents
+            found.append((r.left, r.top, r.right - r.left, r.bottom - r.top))
+            return 1
+
+        ctypes.windll.user32.EnumDisplayMonitors(None, None, proc_type(add), 0)
     except Exception:
-        return 0, 0, win.winfo_screenwidth(), win.winfo_screenheight()
+        found = []
+    if not found:
+        return [(0, 0, win.winfo_screenwidth(), win.winfo_screenheight())]
+    # El monitor principal es el que empieza en (0, 0)
+    found.sort(key=lambda m: (m[0], m[1]) != (0, 0))
+    return found
+
+
+def on_every_monitor(master, make):
+    """Crea la misma ventana en cada monitor (make(area, principal)).
+    Si cierras una, se cierran todas. Devuelve la del monitor principal."""
+    wins = [make(area, i == 0) for i, area in enumerate(monitors(master))]
+    for w in wins:
+        w.peers = [o for o in wins if o is not w]
+    return wins[0]
 
 
 class BreakOverlay(tk.Toplevel):
@@ -573,12 +613,15 @@ class BreakOverlay(tk.Toplevel):
     """
     RING = 190  # diámetro del anillo de progreso
 
-    def __init__(self, master, seconds, can_postpone, on_done, on_postpone):
+    def __init__(self, master, seconds, can_postpone, on_done, on_postpone,
+                 area=None, primary=True):
         super().__init__(master)
         self.seconds = max(10, int(seconds))
         self.on_done, self.on_postpone = on_done, on_postpone
         self.closed = False
         self.finished = False
+        self.primary = primary
+        self.peers = []      # la misma pausa en los otros monitores
         self.s = ui_scale(self)
         p = self.px
 
@@ -587,14 +630,14 @@ class BreakOverlay(tk.Toplevel):
         self.attributes("-alpha", 0.0)
         self.configure(bg=OVERLAY)
         self.protocol("WM_DELETE_WINDOW", lambda: None)   # Alt+F4 no la cierra
-        vx, vy, vw, vh = virtual_screen(self)
-        self.geometry(f"{vw}x{vh}+{vx}+{vy}")
+        ax, ay, aw, ah = area or (0, 0, self.winfo_screenwidth(),
+                                  self.winfo_screenheight())
+        self.geometry(f"{aw}x{ah}+{ax}+{ay}")
 
-        # Tarjeta centrada en la pantalla principal
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        # Tarjeta centrada en este monitor
         card = tk.Frame(self, bg=BG, padx=p(48), pady=p(32),
                         highlightthickness=1, highlightbackground=BORDER)
-        card.place(x=sw / 2 - vx, y=sh / 2 - vy, anchor="center")
+        card.place(relx=0.5, rely=0.5, anchor="center")
 
         tk.Label(card, text="Hora de pararte", fg=FG, bg=BG,
                  font=F(26, "bold")).pack()
@@ -648,7 +691,8 @@ class BreakOverlay(tk.Toplevel):
 
         self.start = time.monotonic()
         self.lift()
-        self.focus_force()
+        if primary:
+            self.focus_force()
         self.animate()
 
     def px(self, v):
@@ -675,7 +719,8 @@ class BreakOverlay(tk.Toplevel):
                 child.pack_forget()
             self.skip.pack_forget()
             self.done_btn.pack(pady=(0, self.px(4)))
-            play_sound("soft")
+            if self.primary:   # un solo sonido aunque haya varios monitores
+                play_sound("soft")
 
         if t < 1.0 or not self.finished:
             self.after(50, self.animate)
@@ -684,6 +729,7 @@ class BreakOverlay(tk.Toplevel):
         if not self.closed:
             self.closed = True
             self.destroy()
+            close_peers(self)
             callback()
 
 
@@ -692,11 +738,11 @@ class BreathePopup(RightPopup):
     PHASES = (("Inhala", 4.0), ("Mantén", 2.0), ("Exhala", 6.0))
     R_MIN, R_MAX = 10, 38
 
-    def __init__(self, master, position, cycles, on_closed):
+    def __init__(self, master, position, cycles, on_closed, area=None):
         self.cycles = max(1, int(cycles))
         self.cycle_len = sum(d for _, d in self.PHASES)
         self.DURATION = self.cycle_len * self.cycles + 1.5
-        super().__init__(master, position, on_closed)
+        super().__init__(master, position, on_closed, area=area)
 
         self.phase_lbl = self.label("", 15, bold=True)
         self.count_lbl = self.label("", 10, color=ACCENT)
@@ -741,8 +787,8 @@ class ReminderPopup(RightPopup):
     """Tu recordatorio personal. Se queda en pantalla hasta que respondas."""
     W, H = 320, 120
 
-    def __init__(self, master, position, reminder, on_done, on_snooze):
-        super().__init__(master, position)
+    def __init__(self, master, position, reminder, on_done, on_snooze, area=None):
+        super().__init__(master, position, area=area)
         self.reminder = reminder
         self.on_done, self.on_snooze = on_done, on_snooze
         wrap = self.px(195)
@@ -1064,8 +1110,8 @@ class App:
                 root.withdraw()   # empezar escondida
             where = "el icono del Dock" if self.home == "dock" else \
                     "el icono junto al reloj"
-            MessagePopup(root, self.cfg["position"], "Blinker Care activo",
-                         f"Ajustes en {where}")
+            self.show_popup(MessagePopup, "Blinker Care activo",
+                            f"Ajustes en {where}")
 
         self.tick()
         self.poll_actions()
@@ -1375,8 +1421,8 @@ class App:
         r = min(due, key=lambda r: r["next"])
         rid = r["id"]
         play_sound("soft")   # siempre suena: no te lo puedes saltar
-        self.replace_popup(ReminderPopup(
-            self.root, self.cfg["position"], r,
+        self.replace_popup(self.show_popup(
+            ReminderPopup, r,
             on_done=lambda: self.reminder_answered(rid, done=True),
             on_snooze=lambda: self.reminder_answered(rid, done=False)))
 
@@ -1444,6 +1490,11 @@ class App:
         if self.cfg["sound"]:
             play_sound("soft")
 
+    def show_popup(self, cls, *args, **kwargs):
+        """Muestra el pop-up en todos los monitores; devuelve el del principal."""
+        return on_every_monitor(self.root, lambda area, _primary: cls(
+            self.root, self.cfg["position"], *args, area=area, **kwargs))
+
     def replace_popup(self, popup):
         """Solo un pop-up a la vez."""
         old, self.popup = self.popup, None
@@ -1455,7 +1506,7 @@ class App:
         if self.busy or self.reminder_open():   # no tapar tu recordatorio
             return
         self.beep()
-        self.replace_popup(BlinkPopup(self.root, self.cfg["position"]))
+        self.replace_popup(self.show_popup(BlinkPopup))
 
     def show_break(self):
         if self.busy:
@@ -1463,9 +1514,11 @@ class App:
         play_sound("alert")   # esta siempre suena: es la importante
         self.replace_popup(None)
         self.busy = True
-        BreakOverlay(self.root, self.cfg["break_length"] * 60,
-                     can_postpone=not self.postponed,
-                     on_done=self.break_finished, on_postpone=self.break_postponed)
+        on_every_monitor(self.root, lambda area, primary: BreakOverlay(
+            self.root, self.cfg["break_length"] * 60,
+            can_postpone=not self.postponed,
+            on_done=self.break_finished, on_postpone=self.break_postponed,
+            area=area, primary=primary))
 
     def break_finished(self):
         self.postponed = False
@@ -1484,8 +1537,8 @@ class App:
         self.beep()
         self.replace_popup(None)
         self.busy = True
-        self.popup = BreathePopup(self.root, self.cfg["position"],
-                                  self.cfg["breath_cycles"], self.break_done)
+        self.popup = self.show_popup(BreathePopup, self.cfg["breath_cycles"],
+                                     self.break_done)
 
     def break_done(self):
         """Terminó una pausa larga (pararse o respirar)."""
@@ -1514,8 +1567,8 @@ class App:
                 self.reset_blink()
                 self.show_blink()
             elif 29 < self.break_left <= 30 and not self.reminder_open():
-                self.replace_popup(MessagePopup(   # aviso previo
-                    self.root, self.cfg["position"], "Pausa en 30 segundos",
+                self.replace_popup(self.show_popup(   # aviso previo
+                    MessagePopup, "Pausa en 30 segundos",
                     "Termina lo que estás haciendo"))
         # Tus recordatorios siguen aunque pongas en pausa los de los ojos
         self.check_reminders()
