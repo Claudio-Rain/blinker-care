@@ -30,7 +30,6 @@ def main():
 
     bc.enable_dpi_awareness()
     root = tk.Tk()
-    bc.setup_root(root)
     root.report_callback_exception = lambda *a: errors.append(repr(a[1]))
     app = bc.App(root)
     app.cfg["breath_cycles"] = 1    # 13,5 s

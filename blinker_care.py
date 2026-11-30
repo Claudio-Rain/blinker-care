@@ -92,6 +92,24 @@ MARGIN_TOP = 40 if IS_MAC else 16      # Mac: barra de menú arriba
 MARGIN_BOTTOM = 100 if IS_MAC else 60  # Windows: barra de tareas / Mac: Dock
 
 
+def F(size, style="normal"):
+    """Fuente de la app.
+    En Mac usamos píxeles (tamaño negativo) para que todo se vea del mismo
+    tamaño que en Windows: Tk en Mac mide los puntos a 72 por pulgada y no a 96."""
+    if IS_MAC:
+        return (FONT, -round(size * 96 / 72), style)
+    return (FONT, size, style)
+
+
+def ui_scale(widget):
+    """Factor para pasar tamaños "de diseño" a píxeles.
+    Windows: según el escalado de pantalla (125 %, 150 %...).
+    Mac: 1, porque macOS ya trabaja en puntos (también en pantallas Retina)."""
+    if IS_MAC:
+        return 1.0
+    return widget.winfo_fpixels("1i") / 96.0
+
+
 def load_config():
     cfg = dict(DEFAULTS)
     try:
@@ -222,7 +240,7 @@ class FlatButton(tk.Label):
         self.hover = ACCENT_HOVER if primary else BORDER
         super().__init__(parent, text=text, bg=self.normal,
                          fg=BG if primary else FG, cursor="hand2",
-                         font=(FONT, size, "bold" if bold else "normal"),
+                         font=F(size, "bold" if bold else "normal"),
                          padx=padx, pady=pady)
         self.command = command
         self.bind("<Button-1>", lambda e: self.invoke())
@@ -250,7 +268,7 @@ class RightPopup(tk.Toplevel):
         self.configure(bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
 
         # Escalado de pantalla (125 %, 150 %...): agrandar todo en proporción
-        self.s = self.winfo_fpixels("1i") / 96.0
+        self.s = ui_scale(self)
         w, h = self.px(self.W), self.px(self.H)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         x = sw - w - self.px(16)
@@ -268,7 +286,7 @@ class RightPopup(tk.Toplevel):
         self.text_box.place(x=self.px(100), rely=0.5, anchor="w")
         self.cx, self.cy = self.px(50), h / 2   # centro del dibujo
 
-        close = tk.Label(self, text="×", fg=MUTED, bg=PANEL, font=(FONT, 14),
+        close = tk.Label(self, text="×", fg=MUTED, bg=PANEL, font=F(14),
                          cursor="hand2")
         close.place(relx=1.0, x=-self.px(8), y=0, anchor="ne")
         close.bind("<Button-1>", lambda e: self.close())
@@ -283,7 +301,7 @@ class RightPopup(tk.Toplevel):
 
     def label(self, text="", size=10, bold=False, color=FG):
         lbl = tk.Label(self.text_box, text=text, fg=color, bg=PANEL, anchor="w",
-                       font=(FONT, size, "bold" if bold else "normal"))
+                       font=F(size, "bold" if bold else "normal"))
         lbl.pack(fill="x")
         return lbl
 
@@ -385,7 +403,7 @@ class BreakOverlay(tk.Toplevel):
         self.on_done, self.on_postpone = on_done, on_postpone
         self.closed = False
         self.finished = False
-        self.s = self.winfo_fpixels("1i") / 96.0
+        self.s = ui_scale(self)
         p = self.px
 
         self.overrideredirect(True)
@@ -403,9 +421,9 @@ class BreakOverlay(tk.Toplevel):
         card.place(x=sw / 2 - vx, y=sh / 2 - vy, anchor="center")
 
         tk.Label(card, text="Hora de pararte", fg=FG, bg=BG,
-                 font=(FONT, 26, "bold")).pack()
+                 font=F(26, "bold")).pack()
         tk.Label(card, text="Tus ojos y tu cuerpo necesitan un descanso",
-                 fg=MUTED, bg=BG, font=(FONT, 12)).pack(pady=(0, p(16)))
+                 fg=MUTED, bg=BG, font=F(12)).pack(pady=(0, p(16)))
 
         d = p(self.RING)
         self.canvas = tk.Canvas(card, width=d, height=d, bg=BG, highlightthickness=0)
@@ -416,9 +434,9 @@ class BreakOverlay(tk.Toplevel):
         self.arc = self.canvas.create_arc(*box, start=90, extent=-359.9,
                                           style="arc", outline=ACCENT, width=w)
         self.time_text = self.canvas.create_text(d / 2, d / 2 - p(8), fill=FG,
-                                                 font=(FONT, 30, "bold"))
+                                                 font=F(30, "bold"))
         self.sub_text = self.canvas.create_text(d / 2, d / 2 + p(28), fill=MUTED,
-                                                font=(FONT, 10), text="restante")
+                                                font=F(10), text="restante")
 
         steps = tk.Frame(card, bg=BG)
         steps.pack(pady=(p(18), p(6)))
@@ -429,10 +447,10 @@ class BreakOverlay(tk.Toplevel):
             row = tk.Frame(steps, bg=BG)
             row.pack(anchor="w", pady=p(3))
             tk.Label(row, text=str(n), fg=BG, bg=ACCENT, width=2,
-                     font=(FONT, 10, "bold")).pack(side="left", padx=(0, p(10)))
-            tk.Label(row, text=text, fg=FG, bg=BG, font=(FONT, 12)).pack(side="left")
+                     font=F(10, "bold")).pack(side="left", padx=(0, p(10)))
+            tk.Label(row, text=text, fg=FG, bg=BG, font=F(12)).pack(side="left")
 
-        tk.Label(card, fg=MUTED, bg=BG, font=(FONT, 10), justify="center",
+        tk.Label(card, fg=MUTED, bg=BG, font=F(10), justify="center",
                  text="Recomendado: cada 20–30 min, mirar lejos al menos 20 segundos\n"
                       "y moverte 1–2 minutos (regla 20-20-20 y pausas activas)."
                  ).pack(pady=(p(10), p(16)))
@@ -448,7 +466,7 @@ class BreakOverlay(tk.Toplevel):
                                            size=11, padx=p(16), pady=p(5))
             self.postpone_btn.pack()
         self.skip = tk.Label(card, text="Saltar esta vez", fg=MUTED, bg=BG,
-                             font=(FONT, 9, "underline"), cursor="hand2")
+                             font=F(9, "underline"), cursor="hand2")
         self.skip.pack(pady=(p(12), 0))
         self.skip.bind("<Button-1>", lambda e: self.close(self.on_done))
 
@@ -666,10 +684,10 @@ class App:
     def build_ui(self):
         r = self.root
         tk.Label(r, text="Blinker Care", fg=FG, bg=BG,
-                 font=(FONT, 18, "bold")).grid(row=0, column=0, columnspan=3,
+                 font=F(18, "bold")).grid(row=0, column=0, columnspan=3,
                                                pady=(16, 0), padx=20, sticky="w")
         tk.Label(r, text="Cuida tus ojos mientras trabajas", fg=MUTED, bg=BG,
-                 font=(FONT, 10)).grid(row=1, column=0, columnspan=3,
+                 font=F(10)).grid(row=1, column=0, columnspan=3,
                                        padx=20, pady=(0, 12), sticky="w")
 
         self.blink_status = self.add_row(2, "Parpadear cada", "blink_minutes",
@@ -678,14 +696,14 @@ class App:
                                          5, 120, 5, "min", self.reset_break)
         self.add_row(4, "   durante", "break_length", 0.5, 15, 0.5, "min", None)
         tk.Label(r, text="   Recomendado: cada 20–30 min, 1–2 min de pausa",
-                 fg=MUTED, bg=BG, font=(FONT, 9)
+                 fg=MUTED, bg=BG, font=F(9)
                  ).grid(row=5, column=0, columnspan=3, padx=20, pady=(0, 6),
                         sticky="w")
         self.breathe_status = self.add_row(6, "Respirar cada", "breathe_minutes",
                                            1, 240, 1, "min", self.reset_breathe)
         self.add_row(7, "   respiraciones", "breath_cycles", 1, 10, 1, "", None)
 
-        tk.Label(r, text="Posición", fg=FG, bg=BG, font=(FONT, 11)
+        tk.Label(r, text="Posición", fg=FG, bg=BG, font=F(11)
                  ).grid(row=8, column=0, padx=(20, 8), pady=4, sticky="w")
         self.pos_var = tk.StringVar(value=POSITIONS.get(self.cfg["position"],
                                                         POSITIONS["abajo"]))
@@ -696,9 +714,9 @@ class App:
         else:
             pos.configure(bg=PANEL, fg=FG, activebackground=BORDER,
                           activeforeground=FG, relief="flat", highlightthickness=0,
-                          font=(FONT, 10))
+                          font=F(10))
             pos["menu"].configure(bg=PANEL, fg=FG, activebackground=ACCENT,
-                                  activeforeground=BG, font=(FONT, 10))
+                                  activeforeground=BG, font=F(10))
         pos.grid(row=8, column=1, columnspan=2, sticky="w")
 
         checks = tk.Frame(r, bg=BG)
@@ -712,13 +730,13 @@ class App:
             tk.Checkbutton(checks, text=text, variable=var, command=cmd,
                            fg=FG, bg=BG, selectcolor=PANEL, activebackground=BG,
                            activeforeground=FG, highlightthickness=0,
-                           font=(FONT, 10),
+                           font=F(10),
                            state="normal" if enabled else "disabled"
                            ).pack(anchor="w")
 
         tests = tk.Frame(r, bg=BG)
         tests.grid(row=10, column=0, columnspan=3, padx=20, pady=(14, 0), sticky="we")
-        tk.Label(tests, text="Probar:", fg=MUTED, bg=BG, font=(FONT, 10)
+        tk.Label(tests, text="Probar:", fg=MUTED, bg=BG, font=F(10)
                  ).pack(side="left", padx=(0, 6))
         FlatButton(tests, "Parpadeo", self.show_blink).pack(side="left")
         FlatButton(tests, "Pausa", self.show_break).pack(side="left", padx=6)
@@ -737,24 +755,24 @@ class App:
                     "Vuelve a abrirla con el icono del Dock.")
         else:
             hint = "Mantén esta ventana abierta (minimizada) para recibir avisos."
-        tk.Label(r, text=hint, fg=MUTED, bg=BG, font=(FONT, 9), justify="left"
+        tk.Label(r, text=hint, fg=MUTED, bg=BG, font=F(9), justify="left"
                  ).grid(row=12, column=0, columnspan=3, padx=20, pady=(0, 14),
                         sticky="w")
 
     def add_row(self, row, text, key, lo, hi, inc, unit, on_change):
-        tk.Label(self.root, text=text, fg=FG, bg=BG, font=(FONT, 11)
+        tk.Label(self.root, text=text, fg=FG, bg=BG, font=F(11)
                  ).grid(row=row, column=0, padx=(20, 8), pady=4, sticky="w")
 
         frame = tk.Frame(self.root, bg=BG)
         frame.grid(row=row, column=1, sticky="w")
         var = tk.StringVar()
         tk.Spinbox(frame, from_=lo, to=hi, increment=inc, textvariable=var,
-                   width=5, font=(FONT, 11), justify="center", relief="flat",
+                   width=5, font=F(11), justify="center", relief="flat",
                    bg=PANEL, fg=FG, buttonbackground=PANEL,
                    insertbackground=FG, highlightthickness=0).pack(side="left")
         var.set(f"{self.cfg[key]:g}")
         if unit:
-            tk.Label(frame, text=unit, fg=MUTED, bg=BG, font=(FONT, 10)
+            tk.Label(frame, text=unit, fg=MUTED, bg=BG, font=F(10)
                      ).pack(side="left", padx=4)
 
         def changed(*_):
@@ -771,7 +789,7 @@ class App:
 
         var.trace_add("write", changed)
 
-        status = tk.Label(self.root, fg=ACCENT, bg=BG, font=(FONT, 10), width=12,
+        status = tk.Label(self.root, fg=ACCENT, bg=BG, font=F(10), width=12,
                           anchor="e")
         status.grid(row=row, column=2, padx=(8, 20), sticky="e")
         return status
@@ -929,17 +947,9 @@ def enable_dpi_awareness():
         pass
 
 
-def setup_root(root):
-    """Mac: Tk mide los puntos a 72 por pulgada; lo igualamos a Windows (96)
-    para que textos y dibujos tengan el mismo tamaño en ambos sistemas."""
-    if IS_MAC:
-        root.tk.call("tk", "scaling", 96 / 72)
-
-
 def main():
     enable_dpi_awareness()
     root = tk.Tk()
-    setup_root(root)
     App(root)
     root.mainloop()
 
